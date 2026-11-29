@@ -72,7 +72,7 @@
 
 ### 方式一：下载 EXE（推荐）
 
-到 [Releases](../../releases) 下载 `快捷转盘.exe`，双击即可，免安装。
+到 [Releases](https://github.com/kksmi/quick-dial/releases) 下载最新的 `QuickDial-x.y.z-win64.exe`（当前 v1.4.0），双击即可，免安装。
 
 首次启动会弹出设置窗口，关闭后程序常驻系统托盘。
 
