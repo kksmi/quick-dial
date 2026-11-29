@@ -217,6 +217,8 @@ def app_stylesheet():
         width: 16px; height: 16px; margin: -6px 0;
         border-radius: 8px; background: #FFFFFF; border: 2px solid %(accent)s;
     }
+    QSlider::sub-page:horizontal:disabled { background: #DFE5EF; }
+    QSlider::handle:horizontal:disabled { background: #F6F8FC; border-color: #C8D1E0; }
     QTabBar::tab {
         background: transparent;
         border: none;
@@ -260,6 +262,8 @@ def app_stylesheet():
         border: 1px solid %(accent)s;
         image: none;
     }
+    QCheckBox:disabled { color: #A9B4C6; }
+    QCheckBox::indicator:disabled { background: #F2F5FA; border-color: #DFE5F0; }
     QScrollBar:vertical {
         background: transparent; width: 10px; margin: 4px;
     }

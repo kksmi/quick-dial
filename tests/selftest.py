@@ -59,6 +59,11 @@ def test_keys():
         ("Ctrl+,", ["ctrl"], 0xBC),
         ("Num5", [], 0x65),
         ("VolumeUp", [], 0xAF),
+        # 键名本身与修饰键别名撞车 / 自带 '+' 的回归：以前 "Menu" 被当成 Alt 别名，
+        # "Num+" 被拆成 "Num" + "="，都会导致绑定后按键不生效
+        ("Menu", [], 0x5D),
+        ("Num+", [], 0x6B),
+        ("Alt+Num+", ["alt"], 0x6B),
     ]
     for label, mods, vk in cases:
         m, v = keymod.parse_label(label)
@@ -89,6 +94,8 @@ def test_config():
     check("默认扇区 = 8", len(wheel["segments"]) == 8)
     check("默认热键 Alt+W", wheel["hotkey"]["label"] == "Alt+W")
     check("默认直径", wheel["diameter"] == cfgmod.DIAMETER_DEFAULT)
+    check("滚轮换轮盘默认关闭", wheel["scroll_switch"] is False)
+    check("滚轮切换灵敏度默认 8", wheel["scroll_sens"] == 8, wheel["scroll_sens"])
 
     # 容错：垃圾输入
     junk = {
@@ -109,6 +116,14 @@ def test_config():
     check("非法颜色被替换", all(seg["color"].startswith("#") for seg in w0["segments"]))
     check("段数至少为 2", len(w0["segments"]) >= 2)
     check("动作被规范化", all(isinstance(s["action"], dict) for s in w0["segments"]))
+
+    # 滚轮切换轮盘的累积逻辑（详见 tools/test_scroll_switch.py）
+    from app import scroll
+
+    check("灵敏度越高阈值越低", scroll.switch_threshold(10) < scroll.switch_threshold(1))
+    sw = scroll.ScrollSwitch(threshold=180, cooldown=0.0)
+    check("未攒够阈值不切换", sw.feed(120) == 0)
+    check("攒够阈值切一格", sw.feed(60) == 1)
 
     # 扇区数量调整
     w = cfgmod.normalize_wheel(cfgmod.make_wheel())
@@ -215,6 +230,15 @@ def test_selection(app):
     check("12 块可打开", len(w12["segments"]) == 12)
     check("12 块：正上方点击 -> 0", w.hit_test(cw, ch - r * 0.7) == 0)
     check("12 块：正右点击 -> 3", w.hit_test(cw + r * 0.7, ch) == 3, w.hit_test(cw + r * 0.7, ch))
+    w.finish_close()
+
+    # 滚轮换轮盘：锁定状态与淡入进度都要延续，否则视觉上会闪、悬停也会丢
+    w.open_wheel(cfgmod.make_wheel(count=6), anchor_x=400, anchor_y=400)
+    w._fade = 1.0
+    w.lock_open()
+    w.open_wheel(cfgmod.make_wheel(count=4), anchor_x=400, anchor_y=400, keep_lock=True)
+    check("换轮盘保持悬停锁定", w.click_locked)
+    check("换轮盘不重新淡入", w._fade == 1.0, w._fade)
     w.finish_close()
     w.deleteLater()
 

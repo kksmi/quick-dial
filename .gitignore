@@ -20,6 +20,28 @@ error.log
 # ---- 本地工作区（含个人环境记录，不公开） ----
 .workbuddy/
 
+# ---- 演示视频素材（体积大，且含本机浏览器登录态） ----
+slides/
+assets/slide/
+
+# ---- 测试运行产生的截图（只在本地留档） ----
+assets/ui_board_exe.png
+assets/ui_keyboard_screen.png
+assets/ui_keyboard_window.png
+assets/ui_settings_exe*.png
+assets/ui_wheel_exe_*.png
+assets/_dbg*.png
+
+# ---- 视频平台发布脚本（依赖本机账号环境） ----
+tools/bili_*.py
+
+# ---- 演示视频制作脚本（依赖本地 slides/ 素材，不入库） ----
+tools/make_voice.py
+tools/make_bgm.py
+tools/render_video.py
+tools/shoot_slides.py
+tools/slides_assets.py
+
 # ---- 编辑器 / 系统 ----
 .vscode/
 .idea/

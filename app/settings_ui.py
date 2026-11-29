@@ -3,7 +3,7 @@
 
 import copy
 
-from PySide6.QtCore import QEvent, QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -34,6 +34,7 @@ from . import keys as keymod
 from . import native
 from . import theme
 from .radial import WheelPreview
+from .virtual_keyboard import VirtualKeyboard, keyboard_icon
 
 
 class RecordButton(QPushButton):
@@ -79,6 +80,11 @@ class RecordButton(QPushButton):
             self.releaseKeyboard()
             self.set_label(self._label)
 
+    def cancel_recording(self):
+        """外部接管输入（如虚拟键盘面板）时主动收手，释放键盘抓取。"""
+        if self._recording:
+            self._set_recording(False)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.RightButton:
             # 右键清除
@@ -115,6 +121,72 @@ class RecordButton(QPushButton):
         if self._recording:
             self._set_recording(False)
         super().focusOutEvent(event)
+
+
+class KeyField(QWidget):
+    """快捷键输入组合件。
+
+    左侧按钮点一下就进入"按下即录制"，右侧键盘图标打开虚拟键盘点选。
+    两条路径都产出 `keys.make_label()` 生成的同构标签，下游无需区分来源。
+    """
+
+    captured = Signal(str)
+    recordingChanged = Signal(bool)
+
+    def __init__(self, placeholder="点击设置快捷键", style_name="Recorder",
+                 compact=False, parent=None):
+        super().__init__(parent)
+        self._board = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self.record = RecordButton(placeholder, style_name)
+        self.record.captured.connect(self.captured)
+        self.record.recordingChanged.connect(self.recordingChanged)
+        lay.addWidget(self.record, 1)
+
+        side = 26 if compact else 30
+        self.kb_btn = QToolButton()
+        self.kb_btn.setObjectName("KbBtn")
+        self.kb_btn.setIcon(keyboard_icon())
+        self.kb_btn.setIconSize(QSize(16, 16))
+        self.kb_btn.setFixedSize(side, side)
+        self.kb_btn.setCursor(Qt.PointingHandCursor)
+        self.kb_btn.setToolTip("打开虚拟键盘，用鼠标点选按键")
+        self.kb_btn.clicked.connect(self.open_board)
+        self.kb_btn.setStyleSheet(
+            "QToolButton { background: #F7F9FD; border: 1px dashed #C9D4E8;"
+            " border-radius: 8px; }"
+            "QToolButton:hover { background: #EDF3FF; border: 1px solid %s; }"
+            "QToolButton:pressed { background: #DCE8FF; }" % theme.UI_ACCENT
+        )
+        lay.addWidget(self.kb_btn)
+
+    # ---------------------------------------------------- 输入
+    def open_board(self):
+        # 录制中按钮抓着键盘，面板会收不到按键，先收手
+        self.record.cancel_recording()
+        if self._board is None:
+            self._board = VirtualKeyboard(self, title="选择快捷键")
+            self._board.keyPicked.connect(self._on_pick)
+            self._board.cleared.connect(lambda: self._on_pick(""))
+        self._board.show_near(self.kb_btn)
+
+    def _on_pick(self, label):
+        self.record.set_label(label)
+        self.captured.emit(label)
+
+    def set_label(self, text):
+        self.record.set_label(text)
+
+    def label(self):
+        return self.record.label()
+
+    def close_board(self):
+        if self._board is not None:
+            self._board.close()
 
 
 class ColorButton(QPushButton):
@@ -286,14 +358,14 @@ class SegmentTable(QTableWidget):
             )
             lay.addWidget(combo)
         elif atype == cfgmod.ACTION_KEYS:
-            # 直接录制真实按键，而不是手打字符串
-            btn = RecordButton("点击录制按键", "RecorderSmall")
-            btn.set_label(value)
-            btn.captured.connect(lambda label, r=row: self._on_value(r, label))
-            btn.recordingChanged.connect(self.recordingChanged)
-            btn.setMinimumWidth(150)
-            btn.setMaximumWidth(200)
-            lay.addWidget(btn)
+            # 直接录制真实按键，或用虚拟键盘点选，而不是手打字符串
+            field = KeyField("点击录制按键", "RecorderSmall", compact=True)
+            field.set_label(value)
+            field.captured.connect(lambda label, r=row: self._on_value(r, label))
+            field.recordingChanged.connect(self.recordingChanged)
+            field.setMinimumWidth(150)
+            field.setMaximumWidth(240)
+            lay.addWidget(field)
             lay.addStretch(1)
         else:
             edit = QLineEdit(value)
@@ -358,6 +430,8 @@ class SegmentTable(QTableWidget):
 
 class SettingsWindow(QWidget):
     """无边框设置窗口。"""
+
+    visibilityChanged = Signal(bool)
 
     def __init__(self, cfg, on_saved=None, icon=None, on_recording=None):
         super().__init__()
@@ -525,7 +599,7 @@ class SettingsWindow(QWidget):
         flay = QGridLayout(form_card)
         flay.setContentsMargins(16, 12, 16, 12)
         flay.setHorizontalSpacing(14)
-        flay.setVerticalSpacing(8)
+        flay.setVerticalSpacing(11)
 
         def label(text):
             lb = QLabel(text)
@@ -535,9 +609,11 @@ class SettingsWindow(QWidget):
         self.name_edit = QLineEdit()
         self.name_edit.textChanged.connect(self._on_name_changed)
 
-        self.hotkey_btn = RecordButton()
-        self.hotkey_btn.captured.connect(self._on_hotkey_changed)
-        self.hotkey_btn.recordingChanged.connect(self._notify_recording)
+        self.hotkey_field = KeyField()
+        self.hotkey_field.captured.connect(self._on_hotkey_changed)
+        self.hotkey_field.recordingChanged.connect(self._notify_recording)
+        # 兼容既有引用（内部仍是同一个录制按钮）
+        self.hotkey_btn = self.hotkey_field.record
 
         self.position_combo = QComboBox()
         self.position_combo.addItem("跟随鼠标光标", cfgmod.POSITION_CURSOR)
@@ -580,6 +656,32 @@ class SettingsWindow(QWidget):
         self.sens_label.setObjectName("Hint")
         slay2.addWidget(self.sens_slider, 1)
         slay2.addWidget(self.sens_label)
+        self.sens_slider.setToolTip("光标偏离圆心的死区：越高越灵敏（仅「鼠标移动方向选中」时生效）")
+
+        # ---- 滚轮切换轮盘（鼠标移动模式下，滚轮不再用于选分区，可改用来换轮盘）
+        self.scroll_check = QCheckBox("呼出时用滚轮切换轮盘")
+        self.scroll_check.toggled.connect(self._on_scroll_switch_toggled)
+        self.scroll_check.setToolTip(
+            "呼出后滚动滚轮即可按顺序切换轮盘，向前向后都能滚，\n"
+            "滚到最后一个继续滚会跳回第一个。\n"
+            "只要有一个轮盘勾选，本次呼出期间就能在所有轮盘之间循环。"
+        )
+
+        scroll_box = QWidget()
+        slay3 = QHBoxLayout(scroll_box)
+        slay3.setContentsMargins(0, 0, 0, 0)
+        slay3.setSpacing(10)
+        self.scroll_sens_slider = QSlider(Qt.Horizontal)
+        self.scroll_sens_slider.setRange(cfgmod.SCROLL_SENS_MIN, cfgmod.SCROLL_SENS_MAX)
+        self.scroll_sens_slider.valueChanged.connect(self._on_scroll_sens_changed)
+        self.scroll_sens_slider.setToolTip(
+            "越高越容易切换：10/9/8 = 滚一格就换，7/6 = 两格，5/4/3 = 三格，2/1 = 四格"
+        )
+        self.scroll_sens_label = QLabel("%d / 10" % cfgmod.SCROLL_SENS_DEFAULT)
+        self.scroll_sens_label.setFixedWidth(64)
+        self.scroll_sens_label.setObjectName("Hint")
+        slay3.addWidget(self.scroll_sens_slider, 1)
+        slay3.addWidget(self.scroll_sens_label)
 
         self.hint_check = QCheckBox("显示底部操作提示")
         self.hint_check.toggled.connect(self._on_hint_toggled)
@@ -589,12 +691,18 @@ class SettingsWindow(QWidget):
         flay.addWidget(label("轮盘名称"), 0, 0)
         flay.addWidget(self.name_edit, 0, 1)
         flay.addWidget(label("呼出快捷键"), 0, 2)
-        flay.addWidget(self.hotkey_btn, 0, 3)
+        flay.addWidget(self.hotkey_field, 0, 3)
 
         self.hotkey_status = QLabel("")
         self.hotkey_status.setObjectName("Hint")
         self.hotkey_status.setWordWrap(True)
         flay.addWidget(self.hotkey_status, 1, 2, 1, 2)
+
+        # 明确告知：窗口打开期间热键是暂停的，免得用户以为程序失灵
+        pause_hint = QLabel("本窗口打开期间，全局热键已暂停（避免配置快捷键时被自己触发）；关闭窗口即恢复。")
+        pause_hint.setObjectName("Hint")
+        pause_hint.setWordWrap(True)
+        flay.addWidget(pause_hint, 7, 0, 1, 4)
 
         flay.addWidget(label("呼出位置"), 2, 0)
         flay.addWidget(self.position_combo, 2, 1)
@@ -606,15 +714,20 @@ class SettingsWindow(QWidget):
         flay.addWidget(label("灵敏度"), 3, 2)
         flay.addWidget(sens_box, 3, 3)
 
-        flay.addWidget(label("转盘大小"), 4, 0)
-        flay.addWidget(size_box, 4, 1, 1, 3)
+        flay.addWidget(label("滚轮切换"), 4, 0)
+        flay.addWidget(self.scroll_check, 4, 1)
+        flay.addWidget(label("切换灵敏度"), 4, 2)
+        flay.addWidget(scroll_box, 4, 3)
+
+        flay.addWidget(label("转盘大小"), 5, 0)
+        flay.addWidget(size_box, 5, 1, 1, 3)
 
         check_row = QHBoxLayout()
         check_row.setSpacing(18)
         check_row.addWidget(self.hint_check)
         check_row.addWidget(self.startup_check)
         check_row.addStretch(1)
-        flay.addLayout(check_row, 5, 0, 1, 4)
+        flay.addLayout(check_row, 6, 0, 1, 4)
 
         flay.setColumnStretch(1, 3)
         flay.setColumnStretch(3, 4)
@@ -672,6 +785,19 @@ class SettingsWindow(QWidget):
         self.btn_save.clicked.connect(self._save)
         fl.addWidget(self.btn_save)
         lay.addWidget(footer)
+
+    # 窗口可见性广播：主程序据此在设置界面打开期间挂起全局热键，
+    # 避免用户在这里配置快捷键时反被热键弹出转盘。
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.visibilityChanged.emit(True)
+
+    def hideEvent(self, event):
+        # 虚拟键盘是独立弹窗，主窗口收起时一并关掉，免得留在桌面上
+        for field in self.findChildren(KeyField):
+            field.close_board()
+        super().hideEvent(event)
+        self.visibilityChanged.emit(False)
 
     def keyPressEvent(self, event):
         # 录制控件会自己抢键盘，这里只处理普通状态下的 Esc
@@ -743,6 +869,12 @@ class SettingsWindow(QWidget):
             self.sens_slider.setValue(int(wheel.get("sensitivity", 6)))
             self.sens_label.setText("%d / 10" % self.sens_slider.value())
             self.sens_slider.setEnabled(wheel.get("select_mode") == cfgmod.SELECT_MOUSE)
+            self.scroll_check.setChecked(bool(wheel.get("scroll_switch", False)))
+            self.scroll_sens_slider.setValue(
+                int(wheel.get("scroll_sens", cfgmod.SCROLL_SENS_DEFAULT))
+            )
+            self.scroll_sens_label.setText("%d / 10" % self.scroll_sens_slider.value())
+            self._sync_scroll_controls(wheel)
             self.hint_check.setChecked(bool(wheel.get("show_hint", True)))
             self.startup_check.setChecked(bool(self._cfg.get("launch_at_startup", False)))
             self.accent_btn.set_color(wheel.get("accent") or "#3B82F6")
@@ -819,7 +951,45 @@ class SettingsWindow(QWidget):
             return
         wheel["select_mode"] = self.select_combo.currentData()
         self.sens_slider.setEnabled(wheel["select_mode"] == cfgmod.SELECT_MOUSE)
+        self._sync_scroll_controls(wheel)
         self._update_preview()
+
+    def _sync_scroll_controls(self, wheel):
+        """滚轮切换只在「鼠标移动方向选中」下有意义，其余情况置灰并说明原因。"""
+        mouse_mode = wheel.get("select_mode") == cfgmod.SELECT_MOUSE
+        checked = bool(wheel.get("scroll_switch"))
+        self.scroll_check.setEnabled(mouse_mode)
+        self.scroll_sens_slider.setEnabled(mouse_mode and checked)
+        self.scroll_sens_label.setEnabled(mouse_mode and checked)
+        if not mouse_mode:
+            self.scroll_check.setToolTip(
+                "「滚轮切换选中」模式下，滚轮已用于在分区之间移动；"
+                "若想用滚轮换轮盘，请把选中方式改成「鼠标移动方向选中」。"
+            )
+        elif len(self._cfg["wheels"]) <= 1:
+            self.scroll_check.setToolTip(
+                "当前只有 1 个轮盘，滚轮切无可切；新建第二个轮盘后即可使用。"
+            )
+        else:
+            self.scroll_check.setToolTip(
+                "呼出后滚动滚轮即可按顺序切换轮盘，向前向后都能滚，\n"
+                "滚到最后一个继续滚会跳回第一个。\n"
+                "只要有一个轮盘勾选，本次呼出期间就能在所有轮盘之间循环。"
+            )
+
+    def _on_scroll_switch_toggled(self, checked):
+        wheel = self._wheel()
+        if wheel is None or self._loading:
+            return
+        wheel["scroll_switch"] = bool(checked)
+        self._sync_scroll_controls(wheel)
+
+    def _on_scroll_sens_changed(self, value):
+        wheel = self._wheel()
+        if wheel is None or self._loading:
+            return
+        wheel["scroll_sens"] = int(value)
+        self.scroll_sens_label.setText("%d / 10" % value)
 
     def _on_count_changed(self, value):
         wheel = self._wheel()

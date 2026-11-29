@@ -349,7 +349,12 @@ class RadialWheel(QWidget):
         return geo.x() + geo.width() / 2.0, geo.y() + geo.height() / 2.0
 
     # ------------------------------------------------------------ 打开/关闭
-    def open_wheel(self, wheel, anchor_x=None, anchor_y=None, hint=""):
+    def open_wheel(self, wheel, anchor_x=None, anchor_y=None, hint="", keep_lock=False):
+        # 已经处于「点击锁定」的悬停态时换轮盘，锁要保持住；
+        # 同一位置重开也不要重新淡入，否则视觉上会闪一下。
+        was_visible = self._active and self._fade > 0.5
+        was_locked = bool(keep_lock and self._click_locked)
+
         self._wheel = wheel
         n = len(wheel.get("segments") or [])
         self._lifts = [0.0] * n
@@ -400,10 +405,13 @@ class RadialWheel(QWidget):
 
         # 初始选中：滚轮模式默认第一块；鼠标模式从"无选中"开始，需移动光标才选中
         self._index = 0 if wheel.get("select_mode") == cfgmod.SELECT_WHEEL else -1
-        self._fade = 0.0
+        if not was_visible:
+            self._fade = 0.0
         self.show()
         self.raise_()
         self._timer.start()
+        if was_locked:
+            self.lock_open()
         self.update()
 
     def close_wheel(self):

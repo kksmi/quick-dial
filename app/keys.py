@@ -232,38 +232,51 @@ def make_label(mods, vk):
     return "+".join(parts)
 
 
-def parse_label(label):
-    """标签 -> (mods 列表, vk)。
+# 修饰键别名表。注意：这里不能收 "menu" —— VK 0x5D(Menu 键)的显示名正是 "Menu"，
+# 一旦把它当 Alt 的别名，"Menu" 这个键就再也解析不出来了。
+_MOD_TOKEN = {
+    "ctrl": MOD_CTRL, "control": MOD_CTRL,
+    "alt": MOD_ALT,
+    "shift": MOD_SHIFT,
+    "win": MOD_WIN, "meta": MOD_WIN, "cmd": MOD_WIN, "super": MOD_WIN,
+}
 
-    接受任意顺序、大小写不敏感，无法解析时返回 (None, None)。
+
+def parse_label(label):
+    """标签 -> (mods 列表, vk)。大小写、修饰键顺序都不敏感。
+
+    从右往左找最长的"可识别键名"后缀，因此键名里自带 '+' 的键
+    （小键盘 "+" 显示为 "Num+"）也能正确解析为 Alt+Num+ 这类组合。
+    无法解析时返回 (None, None)。
     """
     if not label:
         return None, None
-    parts = [p for p in str(label).split("+") if p != ""]
-    if not parts:
+    text = str(label).strip()
+    if not text:
         return None, None
-    # 末尾空字符串表示主键就是 '+' 本身
-    if str(label).endswith("+"):
-        parts.append("=")
-    mods = []
-    vk = None
-    for i, raw in enumerate(parts):
-        token = raw.strip().lower()
-        if token in ("ctrl", "control"):
-            mods.append(MOD_CTRL)
-        elif token in ("alt", "menu"):
-            mods.append(MOD_ALT)
-        elif token in ("shift",):
-            mods.append(MOD_SHIFT)
-        elif token in ("win", "meta", "cmd", "super"):
-            mods.append(MOD_WIN)
-        else:
-            vk = vk_from_name(raw)
-    if vk is None:
-        return None, None
-    if is_modifier_vk(vk):
-        return None, None
-    return mods, vk
+
+    starts = [0] + [i + 1 for i, ch in enumerate(text) if ch == "+"]
+    for start in reversed(starts):  # 先试最长后缀
+        vk = vk_from_name(text[start:])
+        if vk is None or is_modifier_vk(vk):
+            continue
+        prefix = text[:max(0, start - 1)] if start > 0 else ""
+        mods = []
+        ok = True
+        for raw in [p for p in prefix.split("+") if p.strip() != ""]:
+            mod = _MOD_TOKEN.get(raw.strip().lower())
+            if mod is None:
+                ok = False
+                break
+            if mod not in mods:
+                mods.append(mod)
+        if ok:
+            return mods, vk
+
+    # 兼容旧写法 "Ctrl++"（末位主键写作 '+'）
+    if text.endswith("++"):
+        return parse_label(text[:-1] + "=")
+    return None, None
 
 
 def _qv(value):

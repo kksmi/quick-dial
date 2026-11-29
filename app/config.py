@@ -24,6 +24,10 @@ POSITION_CENTER = "center"
 SELECT_MOUSE = "mouse"
 SELECT_WHEEL = "wheel"
 
+SCROLL_SENS_MIN = 1
+SCROLL_SENS_MAX = 10
+SCROLL_SENS_DEFAULT = 8
+
 ACTION_KEYS = "keys"
 ACTION_LAUNCH = "launch"
 ACTION_URL = "url"
@@ -101,6 +105,9 @@ def make_wheel(name="主轮盘", hotkey_label="Alt+W", theme_key=None, count=8):
         "diameter": DIAMETER_DEFAULT,
         "select_mode": SELECT_MOUSE,
         "sensitivity": 6,
+        # 鼠标光标移动模式下，呼出转盘后可用滚轮切换到其它轮盘
+        "scroll_switch": False,
+        "scroll_sens": SCROLL_SENS_DEFAULT,
         "theme": theme_key,
         "accent": theme.get_palette(theme_key)[0],
         "show_hint": True,
@@ -183,6 +190,10 @@ def normalize_wheel(raw):
 
     wheel["diameter"] = _as_int(raw.get("diameter"), DIAMETER_DEFAULT, DIAMETER_MIN, DIAMETER_MAX)
     wheel["sensitivity"] = _as_int(raw.get("sensitivity"), 6, 1, 10)
+    wheel["scroll_switch"] = bool(raw.get("scroll_switch", False))
+    wheel["scroll_sens"] = _as_int(
+        raw.get("scroll_sens"), SCROLL_SENS_DEFAULT, SCROLL_SENS_MIN, SCROLL_SENS_MAX
+    )
     wheel["show_hint"] = bool(raw.get("show_hint", True))
 
     theme_key = _as_str(raw.get("theme"), theme.DEFAULT_THEME)

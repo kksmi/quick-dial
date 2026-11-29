@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import actions, config as cfgmod, keys as keymod, native, theme
+from . import actions, config as cfgmod, keys as keymod, native, scroll, theme
 from .radial import RadialWheel
 
 # 热键修饰键（配置里的字符串）-> 归一化后的通用 VK
@@ -44,6 +44,7 @@ class Controller(QObject):
     hotkey_pressed = Signal(int)
     hotkey_released = Signal()
     wheel_scrolled = Signal(int)
+    wheel_switched = Signal(int)  # 滚轮切换轮盘：+1 下一个，-1 上一个
 
     def __init__(self, app: QApplication):
         super().__init__()
@@ -55,6 +56,8 @@ class Controller(QObject):
         self.tray = None
         self.enabled = True
         self._record_paused = False
+        self._win_visible = False
+        self._recording = False
         self._active_wheel = -1
         # 钩子线程本地维护的"热键已按下"状态，主线程不参与判断
         self._armed = False
@@ -66,12 +69,25 @@ class Controller(QObject):
         self._cancel_pending = False
         self._wait_ms = 0
         self._wait_limit = 1200
+        # 滚轮切轮盘的累积器：钩子线程 feed、主线程 reset
+        self._scroll = scroll.ScrollSwitch()
+        # 本次呼出的滚轮切换开关快照。必须是「会话级」而不是读当前轮盘的配置：
+        # 否则切到没勾选的轮盘后 _on_wheel_raw 会直接放行滚轮，看起来就是卡住不循环。
+        self._scroll_on = False
+        self._scroll_sens = 8
 
         self.hotkey_pressed.connect(self._open_wheel)
         self.hotkey_released.connect(self._on_release)
         self.wheel_scrolled.connect(self._on_scroll)
+        self.wheel_switched.connect(self._cycle_wheel)
         self.wheel.segmentClicked.connect(self._on_segment_clicked)
         self.wheel.dismissRequested.connect(self._on_dismiss)
+
+        # 兜底轮询：无边框窗口在部分场景（打包后点 X / WM_CLOSE）不会触发 hideEvent，
+        # 只靠信号会出现「窗口已关但热键还挂着」或「热键一直不恢复」。
+        self._suspend_timer = QTimer(self)
+        self._suspend_timer.setInterval(400)
+        self._suspend_timer.timeout.connect(self._check_settings_visible)
 
         # 光标轮询：16ms 一帧，只在转盘打开时工作
         self._cursor_timer = QTimer(self)
@@ -89,11 +105,13 @@ class Controller(QObject):
         if not ok:
             return False
         self._build_tray()
+        self._suspend_timer.start()
         return True
 
     def shutdown(self):
         self._cursor_timer.stop()
         self._wait_timer.stop()
+        self._suspend_timer.stop()
         self.hooks.stop()
         if self.tray:
             self.tray.hide()
@@ -125,6 +143,14 @@ class Controller(QObject):
                 self._armed = False
                 self._emit_cancel()
                 return True
+            # 点击过分区（悬停锁定、热键早已松开）时再按呼出键：
+            # 不必先点中心关闭，直接按当前光标位置重新展开一次。
+            if is_down and not self._armed:
+                index = self._match_hotkey(vk)
+                if index is not None:
+                    self._arm(index, vk, now)
+                    self.hotkey_pressed.emit(index)
+                    return True
             if not is_down and (vk == self._armed_vk or vk in self._armed_mods):
                 self._armed = False
                 self.hotkey_released.emit()
@@ -140,6 +166,24 @@ class Controller(QObject):
         if not is_down:
             return False
 
+        index = self._match_hotkey(vk)
+        if index is None:
+            return False
+        self._arm(index, vk, now)
+        self.hotkey_pressed.emit(index)
+        return True
+
+    def _arm(self, index, vk, now):
+        """记录"本次热键正在按着"，供松手判断与自动解锁使用。"""
+        wheel = self.cfg["wheels"][index]
+        mods = (wheel.get("hotkey") or {}).get("mods") or []
+        self._armed = True
+        self._armed_vk = vk
+        self._armed_mods = frozenset(_MOD_STR_TO_VK[m] for m in mods if m in _MOD_STR_TO_VK)
+        self._armed_ts = now
+
+    def _match_hotkey(self, vk):
+        """当前按键是否命中某个轮盘的呼出快捷键，命中返回轮盘序号。"""
         ctrl, alt, shift, win = native.modifier_state()
         for i, w in enumerate(self.cfg["wheels"]):
             hk = w.get("hotkey") or {}
@@ -152,23 +196,29 @@ class Controller(QObject):
                 and ("shift" in mods) == shift
                 and ("win" in mods) == win
             ):
-                self._armed = True
-                self._armed_vk = vk
-                self._armed_mods = frozenset(
-                    _MOD_STR_TO_VK[m] for m in mods if m in _MOD_STR_TO_VK
-                )
-                self._armed_ts = now
-                self.hotkey_pressed.emit(i)
-                return True
-        return False
+                return i
+        return None
 
     def _on_wheel_raw(self, delta):
+        """滚轮：滚轮选中模式切分区；鼠标模式且开启时切轮盘。"""
         if not self.enabled or not self.wheel.active:
             return False
         wheel_cfg = self.wheel.wheel_config()
-        if not wheel_cfg or wheel_cfg.get("select_mode") != cfgmod.SELECT_WHEEL:
+        if not wheel_cfg:
             return False
-        self.wheel_scrolled.emit(1 if delta > 0 else -1)
+
+        if wheel_cfg.get("select_mode") == cfgmod.SELECT_WHEEL and not self._scroll_on:
+            self.wheel_scrolled.emit(1 if delta > 0 else -1)
+            return True
+
+        if not self._scroll_on:
+            return False
+        if len(self.cfg["wheels"]) <= 1:
+            return False  # 只有一个轮盘，滚轮切无可切，交还给前台程序
+
+        step = self._scroll.feed(delta)
+        if step:
+            self.wheel_switched.emit(step)
         return True
 
     def _emit_cancel(self):
@@ -178,20 +228,86 @@ class Controller(QObject):
         # 注：为避免额外的信号定义，取消通过 _cancel_pending 标记传递
 
     # ------------------------------------------------------------ 主线程：打开/关闭
-    def _open_wheel(self, index):
+    def _open_wheel(self, index, anchor=None, keep_lock=False):
         if not (0 <= index < len(self.cfg["wheels"])):
             return
         wheel_cfg = self.cfg["wheels"][index]
         self._active_wheel = index
         self._cancel_pending = False
         self._pending_action = None
-        hk_label = (wheel_cfg.get("hotkey") or {}).get("label", "")
-        if wheel_cfg.get("show_hint", True):
-            hint = "松开 %s 执行 · Esc 取消" % hk_label if hk_label else "Esc 取消"
-        else:
-            hint = ""
-        self.wheel.open_wheel(wheel_cfg, hint=hint)
+        self._wait_timer.stop()
+        self._scroll.reset()
+        # keep_lock=True 是滚轮切换自己触发的重开，此时沿用本次呼出的快照，
+        # 不能按新轮盘的配置重算，否则切到未勾选的轮盘就当場失去滚轮能力。
+        if not keep_lock:
+            self._scroll_session(wheel_cfg)
+        ax, ay = anchor if anchor else (None, None)
+        self.wheel.open_wheel(
+            wheel_cfg,
+            anchor_x=ax,
+            anchor_y=ay,
+            hint=self._hint_for(wheel_cfg, index, switched=keep_lock),
+            keep_lock=keep_lock,
+        )
         self._cursor_timer.start()
+
+    def _scroll_session(self, wheel_cfg):
+        """呼出瞬间决定本次「滚轮切换轮盘」是否启用、按什么灵敏度。
+
+        启用后整个呼出期间（含滚到其它轮盘后）都不再变化，这样一个方向滚下去
+        一定能绕完一圈回到起点，不会在某个未勾选的轮盘上被卡住。
+        """
+        total = len(self.cfg["wheels"])
+        if total <= 1 or wheel_cfg.get("select_mode") != cfgmod.SELECT_MOUSE:
+            self._scroll_on = False
+            self._scroll_sens = 8
+            self._scroll.set_threshold(scroll.switch_threshold(8))
+            return
+        if wheel_cfg.get("scroll_switch"):
+            self._scroll_on = True
+            self._scroll_sens = wheel_cfg.get("scroll_sens", 8)
+        else:
+            # 起手的这个轮盘没勾，但只要别的轮盘勾了，也应该能从它开始滚，
+            # 否则用户从副轮盘按热键呼出时就完全滚不动。
+            other = next(
+                (
+                    w
+                    for w in self.cfg["wheels"]
+                    if w.get("scroll_switch")
+                    and w.get("select_mode") == cfgmod.SELECT_MOUSE
+                ),
+                None,
+            )
+            self._scroll_on = other is not None
+            self._scroll_sens = (other or {}).get("scroll_sens", 8)
+        self._scroll.set_threshold(scroll.switch_threshold(self._scroll_sens))
+
+    def _hint_for(self, wheel_cfg, index, switched=False):
+        """底部提示：多轮盘且开启滚轮切换时，把序号一起显示出来。"""
+        if not wheel_cfg.get("show_hint", True):
+            return ""
+        parts = []
+        total = len(self.cfg["wheels"])
+        if total > 1 and self._scroll_on:
+            parts.append("滚轮切换 %d/%d" % (index + 1, total))
+        label = (wheel_cfg.get("hotkey") or {}).get("label", "")
+        if switched:
+            # 切换后用户手里按着的还是起手轮盘的热键，此时显示当前轮盘的热键
+            # 会让人以为要换一个键按，写成「松开即执行」才不误导。
+            parts.append("松开即执行")
+        elif label:
+            parts.append("松开 %s 执行" % label)
+        parts.append("Esc 取消")
+        return " · ".join(parts)
+
+    def _cycle_wheel(self, direction):
+        """滚轮切到相邻轮盘：圆心保持不动，避免转盘在屏幕上乱跳。"""
+        total = len(self.cfg["wheels"])
+        if total <= 1 or not self.wheel.active or not self._scroll_on:
+            return
+        # 按配置里的轮盘顺序循环：最后一个再往后就是第一个（反向前一个同理）
+        index = (self._active_wheel + (1 if direction >= 0 else -1)) % total
+        self._open_wheel(index, anchor=self.wheel.center_global(), keep_lock=True)
 
     def _on_release(self):
         cancelled = self._cancel_pending
@@ -331,15 +447,37 @@ class Controller(QObject):
                 icon=make_app_icon(),
                 on_recording=self._on_recording_state,
             )
+            self.settings.visibilityChanged.connect(self._on_settings_visible)
         else:
             self.settings.reload(self.cfg)
         self.settings.show()
         self.settings.raise_()
         self.settings.activateWindow()
 
+    # ------------------------------------------------------------ 热键挂起
+    def _update_suspend(self):
+        """设置窗口可见或正在录制按键时，挂起全局热键。
+
+        只挂「录制中」不够：用户点完录制、或焦点被抢走后热键会立刻恢复，
+        在设置界面里随手按一个组合键就会把转盘弹出来。
+        """
+        self._record_paused = bool(self._win_visible or self._recording)
+
+    def _on_settings_visible(self, visible):
+        self._win_visible = bool(visible)
+        self._update_suspend()
+
     def _on_recording_state(self, recording):
-        """设置界面录制按键时挂起热键，录制结束恢复。"""
-        self._record_paused = bool(recording)
+        """录制按键期间也挂起（与窗口可见性取或）。"""
+        self._recording = bool(recording)
+        self._update_suspend()
+
+    def _check_settings_visible(self):
+        """兜底：每 400ms 校一次设置窗口可见性，避免信号漏掉导致热键不恢复。"""
+        visible = bool(self.settings is not None and self.settings.isVisible())
+        if visible != self._win_visible:
+            self._win_visible = visible
+            self._update_suspend()
 
     def _on_settings_saved(self, new_cfg):
         self.apply_config(new_cfg)
