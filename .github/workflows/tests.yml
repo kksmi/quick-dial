@@ -41,5 +41,17 @@ jobs:
 
       - name: 滚轮换轮盘 / 悬浮后重按热键
         env:
+          QT_QPA_PLATFORM: offscreen
           QUICKDIAL_SKIP_HOOKS: "1"
         run: python tools/test_scroll_switch.py
+
+      - name: 虚拟键盘（布局几何 / 标签同构 / 点选写回）
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tools/test_virtual_keyboard.py
+
+      - name: 设置窗口打开与录制期间挂起热键
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QUICKDIAL_SKIP_HOOKS: "1"
+        run: python tools/test_record_suspend.py
